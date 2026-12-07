@@ -64,6 +64,7 @@ pub struct GitTool {
     pub note: Option<String>,
     pub file_note: Option<String>,
     project: PathBuf,
+    /// Explicit comparison requested by the user, including after a failed refresh.
     selected_base: Option<String>,
     base_filter: String,
     repo_rx: Option<Job<Repository>>,
@@ -221,7 +222,6 @@ impl GitTool {
                     let tree_changed = self.repo.as_ref().is_none_or(|old| {
                         old.root != repo.root || !Arc::ptr_eq(&old.files, &repo.files)
                     });
-                    self.selected_base = Some(repo.base.clone());
                     let old = self.repo.replace(repo);
                     std::thread::spawn(move || drop(old));
                     if tree_changed {
@@ -230,9 +230,6 @@ impl GitTool {
                     self.note = None;
                 }
                 Err(error) => {
-                    // Keep the label aligned with the displayed data when a
-                    // requested revision does not exist (for example HEAD~1).
-                    self.selected_base = self.repo.as_ref().map(|repo| repo.base.clone());
                     self.note = Some(error);
                 }
             }
@@ -582,6 +579,9 @@ impl GitTool {
         }
         let mut selected = None;
         let mut refresh = false;
+        if let Some(note) = &self.note {
+            ui.label(RichText::new(note).color(working()));
+        }
         if let Some(repo) = &self.repo {
             let previous_base = self.selected_base.as_deref().unwrap_or(&repo.base);
             let mut base = previous_base.to_owned();
@@ -729,9 +729,17 @@ impl GitTool {
             ui.add_space(6.0);
             if base != previous_base {
                 self.selected_base = Some(base);
+                self.note = None;
                 refresh = true;
                 self.file = None;
                 self.failed_file = None;
+            }
+            if self
+                .selected_base
+                .as_ref()
+                .is_some_and(|base| base != &repo.base)
+            {
+                ui.weak(format!("Showing the last comparison against {}", repo.base));
             }
             if changes_only {
                 ui.add(
@@ -794,9 +802,6 @@ impl GitTool {
                 ui.weak("…");
                 ui.label("Reading repository…");
             });
-        }
-        if let Some(note) = &self.note {
-            ui.label(RichText::new(note).color(working()));
         }
         if refresh {
             self.pr_key = None;
@@ -3031,6 +3036,35 @@ mod tests {
             tool.file_rx.is_some(),
             "Git work starts once the buffer settles"
         );
+    }
+
+    #[test]
+    fn failed_comparison_refresh_keeps_the_selected_branch() {
+        let project = Path::new("/project");
+        let (tx, rx) = mpsc::channel();
+        tx.send(Err("Git operation timed out".into())).unwrap();
+        let mut tool = GitTool {
+            project: project.into(),
+            selected_base: Some("origin/release".into()),
+            repo_rx: Some(rx),
+            repo: Some(Repository {
+                root: project.into(),
+                branch: "feature".into(),
+                head: "abc".into(),
+                base: "origin/master".into(),
+                merge_base: Some("def".into()),
+                branches: vec!["origin/master".into(), "origin/release".into()],
+                remote: None,
+                files: vec![].into(),
+            }),
+            ..Default::default()
+        };
+
+        tool.poll(project, &egui::Context::default());
+
+        assert_eq!(tool.selected_base.as_deref(), Some("origin/release"));
+        assert_eq!(tool.repo.as_ref().unwrap().base, "origin/master");
+        assert_eq!(tool.note.as_deref(), Some("Git operation timed out"));
     }
 
     #[test]

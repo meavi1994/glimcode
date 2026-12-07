@@ -12,6 +12,9 @@ use std::{
 /// The most a single Git command may write before the rest is dropped. The
 /// editor refuses files above 20 MiB, so this is already generous.
 const MAX_OUTPUT_BYTES: u64 = 32 * 1024 * 1024;
+const GIT_TIMEOUT: Duration = Duration::from_secs(20);
+// Whole-repository operations can take longer on large worktrees and histories.
+const COMPARISON_SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ChangedFile {
@@ -184,16 +187,22 @@ fn command(root: &Path) -> Command {
     command
 }
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    git_with_timeout(root, args, GIT_TIMEOUT)
+}
+fn git_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<Vec<u8>> {
     let mut cmd = command(root);
     cmd.args(args);
-    let output = run(cmd, None, Duration::from_secs(20))?;
+    let output = run(cmd, None, timeout)?;
     if !output.success {
         bail!("{}", output.error);
     }
     Ok(output.bytes)
 }
 fn text(root: &Path, args: &[&str]) -> Result<String> {
-    Ok(String::from_utf8(git(root, args)?)?
+    text_with_timeout(root, args, GIT_TIMEOUT)
+}
+fn text_with_timeout(root: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    Ok(String::from_utf8(git_with_timeout(root, args, timeout)?)?
         .trim_end_matches('\n')
         .to_owned())
 }
@@ -299,7 +308,7 @@ pub fn repository_refresh_paths(
                         "--",
                     ])
                     .args(chunk);
-                let result = run(status, None, Duration::from_secs(20))?;
+                let result = run(status, None, GIT_TIMEOUT)?;
                 if !result.success {
                     bail!("{}", result.error);
                 }
@@ -342,10 +351,12 @@ pub fn repository_refresh_paths(
             files.extend(next);
         } else {
             parse_status(
-                &git(
+                &git_with_timeout(
                     &previous.root,
                     &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
-                )?,
+                    COMPARISON_SCAN_TIMEOUT,
+                )
+                .context("Reading working-tree status")?,
                 &mut files,
             );
             for file in files.values_mut() {
@@ -364,7 +375,7 @@ pub fn repository_refresh_paths(
             .insert(root.to_owned(), (checked, previous.clone()));
         return Ok(previous);
     }
-    let mut repo = repository(root, base)?;
+    let mut repo = repository_with_scan_timeout(root, base, COMPARISON_SCAN_TIMEOUT)?;
     if let Some((_, previous)) = &previous
         && previous.files == repo.files
     {
@@ -386,6 +397,14 @@ pub fn repository_refresh_paths(
 }
 
 pub fn repository(project: &Path, requested_base: Option<&str>) -> Result<Repository> {
+    repository_with_scan_timeout(project, requested_base, GIT_TIMEOUT)
+}
+
+fn repository_with_scan_timeout(
+    project: &Path,
+    requested_base: Option<&str>,
+    scan_timeout: Duration,
+) -> Result<Repository> {
     let root = PathBuf::from(
         text(project, &["rev-parse", "--show-toplevel"])
             .context("This folder is not in a Git repository")?,
@@ -406,23 +425,25 @@ pub fn repository(project: &Path, requested_base: Option<&str>) -> Result<Reposi
     .filter(|r| !r.ends_with("/HEAD"))
     .map(str::to_owned)
     .collect();
-    let base = requested_base
-        .filter(|b| matches!(*b, "HEAD" | "HEAD~1") || branches.iter().any(|r| r == b))
-        .map(str::to_owned)
-        .or_else(|| {
-            ["origin/main", "origin/master", "main", "master"]
-                .into_iter()
-                .find(|b| branches.iter().any(|r| r == b))
-                .map(str::to_owned)
-        })
-        .or_else(|| branches.iter().find(|r| **r != branch).cloned())
-        .unwrap_or_else(|| {
-            if head.is_empty() {
-                "Empty repository".into()
-            } else {
-                "HEAD".into()
-            }
-        });
+    let base = if let Some(base) = requested_base {
+        if !matches!(base, "HEAD" | "HEAD~1") && !branches.iter().any(|branch| branch == base) {
+            bail!("The selected comparison branch {base} is unavailable.");
+        }
+        base.to_owned()
+    } else {
+        ["origin/main", "origin/master", "main", "master"]
+            .into_iter()
+            .find(|b| branches.iter().any(|r| r == b))
+            .map(str::to_owned)
+            .or_else(|| branches.iter().find(|r| **r != branch).cloned())
+            .unwrap_or_else(|| {
+                if head.is_empty() {
+                    "Empty repository".into()
+                } else {
+                    "HEAD".into()
+                }
+            })
+    };
     let merge_base = if base == "HEAD~1" {
         if head.is_empty() {
             bail!("HEAD~1 is unavailable: this repository has no previous commit.");
@@ -442,8 +463,8 @@ pub fn repository(project: &Path, requested_base: Option<&str>) -> Result<Reposi
         Some(head.clone())
     } else {
         Some(
-            text(&root, &["merge-base", &base, "HEAD"])
-                .context("The selected base has no common ancestor with this branch")?,
+            text_with_timeout(&root, &["merge-base", &base, "HEAD"], scan_timeout)
+                .with_context(|| format!("Finding a common ancestor with {base}"))?,
         )
     };
     let mut files = BTreeMap::new();
@@ -451,7 +472,7 @@ pub fn repository(project: &Path, requested_base: Option<&str>) -> Result<Reposi
         && base != &head
     {
         parse_changes(
-            &git(
+            &git_with_timeout(
                 &root,
                 &[
                     "diff",
@@ -464,16 +485,20 @@ pub fn repository(project: &Path, requested_base: Option<&str>) -> Result<Reposi
                     "HEAD",
                     "--",
                 ],
-            )?,
+                scan_timeout,
+            )
+            .context("Comparing committed files")?,
             true,
             &mut files,
         );
     }
     parse_status(
-        &git(
+        &git_with_timeout(
             &root,
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        )?,
+            scan_timeout,
+        )
+        .context("Reading working-tree status")?,
         &mut files,
     );
     // A working-tree restoration of a committed deletion is no longer deleted.
@@ -1292,6 +1317,15 @@ pub(crate) mod tests {
         let detail = commit_detail(&repo, &original.blame[1])?;
         assert_eq!(detail.subject, "Change function");
         assert!(detail.pr_note.is_some());
+        Ok(())
+    }
+    #[test]
+    fn missing_comparison_branch_does_not_load_the_default() -> Result<()> {
+        let dir = setup()?;
+        let root = dir.path();
+        assert_eq!(repository(root, None)?.base, "origin/main");
+        let error = repository(root, Some("origin/release")).unwrap_err();
+        assert!(error.to_string().contains("origin/release is unavailable"));
         Ok(())
     }
     #[test]
